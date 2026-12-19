@@ -1,0 +1,1025 @@
+name: PAI AUTO EDITOR V2 - 1080P 60FPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: AI speech recognition
+        required: true
+        default: small
+        type: choice
+        options:
+          - base
+          - small
+          - medium
+
+      layout:
+        description: Video layout
+        required: true
+        default: fit
+        type: choice
+        options:
+          - fit
+          - crop
+
+      show_cta:
+        description: Show shopping cart message
+        required: true
+        default: true
+        type: boolean
+
+      subtitle_size:
+        description: Subtitle size
+        required: true
+        default: "76"
+        type: choice
+        options:
+          - "64"
+          - "70"
+          - "76"
+          - "82"
+          - "88"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Download video and audio
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          lfs: true
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install video editing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            fonts-thai-tlwg \
+            fontconfig
+
+          fc-cache -f
+          fc-match Garuda
+          ffmpeg -version
+
+      - name: Install AI and Thai language tools
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "faster-whisper>=1.1,<2" \
+            "pythainlp>=5,<6" \
+            "Pillow>=10,<13"
+
+      - name: Create PAI editing engine
+        run: |
+          cat > pai_editor.py <<'PY'
+          import os
+          import json
+          import math
+          import subprocess
+
+          from pathlib import Path
+          from fractions import Fraction
+
+          from faster_whisper import WhisperModel
+          from pythainlp.tokenize import word_tokenize
+          from PIL import ImageFont
+
+          ROOT = Path.cwd()
+          OUTPUT = ROOT / "output"
+
+          OUTPUT.mkdir(exist_ok=True)
+
+          WIDTH = 1080
+          HEIGHT = 1920
+          FPS = 60
+
+          CRF = 17
+          AUDIO_BITRATE = "256k"
+          SAMPLE_RATE = 48000
+
+          MODEL = os.environ.get(
+              "WHISPER_MODEL", "small"
+          )
+
+          LAYOUT = os.environ.get(
+              "VIDEO_LAYOUT", "fit"
+          )
+
+          SHOW_CTA = (
+              os.environ.get(
+                  "SHOW_CTA", "true"
+              ).lower() == "true"
+          )
+
+          FONT_SIZE = int(
+              os.environ.get("FONT_SIZE", "76")
+          )
+
+          if MODEL not in {"base", "small", "medium"}:
+              raise ValueError("Invalid model")
+
+          if LAYOUT not in {"fit", "crop"}:
+              raise ValueError("Invalid layout")
+
+          if FONT_SIZE not in {64, 70, 76, 82, 88}:
+              raise ValueError("Invalid font size")
+
+          VIDEO_TYPES = {
+              ".mp4",
+              ".mov",
+              ".mkv",
+              ".webm",
+              ".avi",
+              ".m4v"
+          }
+
+          AUDIO_TYPES = {
+              ".mp3",
+              ".wav",
+              ".aac",
+              ".m4a",
+              ".ogg",
+              ".flac",
+              ".opus"
+          }
+
+          print("=" * 60)
+          print("PAI AUTO EDITOR V2")
+          print("FULL HD 1080x1920 / 60 FPS")
+          print("=" * 60)
+
+          def run(command):
+              subprocess.run(
+                  command,
+                  check=True
+              )
+
+          def probe(filepath):
+              raw = subprocess.check_output([
+                  "ffprobe",
+                  "-v", "error",
+                  "-show_streams",
+                  "-show_format",
+                  "-of", "json",
+                  str(filepath)
+              ])
+
+              return json.loads(raw)
+
+          def get_fps(stream):
+              try:
+                  return float(Fraction(
+                      stream.get(
+                          "avg_frame_rate", "0/1"
+                      )
+                  ))
+              except (ValueError, ZeroDivisionError):
+                  return 0.0
+
+          files = sorted(
+              p for p in ROOT.iterdir()
+              if p.is_file()
+              and not p.is_symlink()
+          )
+
+          videos = [
+              p for p in files
+              if p.suffix.lower() in VIDEO_TYPES
+          ]
+
+          audios = [
+              p for p in files
+              if p.suffix.lower() in AUDIO_TYPES
+          ]
+
+          if len(videos) != 1:
+              raise RuntimeError(
+                  "Upload exactly ONE video file "
+                  "to the repository root."
+              )
+
+          if len(audios) > 1:
+              raise RuntimeError(
+                  "Upload only ONE narration file."
+              )
+
+          video = videos[0]
+          audio = audios[0] if audios else video
+
+          print("Video:", video.name)
+          print("Audio:", audio.name)
+
+          video_data = probe(video)
+          audio_data = probe(audio)
+
+          video_stream = next(
+              (
+                  s for s in video_data["streams"]
+                  if s.get("codec_type") == "video"
+                  and not s.get(
+                      "disposition", {}
+                  ).get("attached_pic", 0)
+              ),
+              None
+          )
+
+          audio_stream = next(
+              (
+                  s for s in audio_data["streams"]
+                  if s.get("codec_type") == "audio"
+              ),
+              None
+          )
+
+          if video_stream is None:
+              raise RuntimeError(
+                  "Video stream not found."
+              )
+
+          if audio_stream is None:
+              raise RuntimeError(
+                  "Audio stream not found."
+              )
+
+          source_fps = get_fps(video_stream)
+
+          video_duration = float(
+              video_data["format"]["duration"]
+          )
+
+          if (
+              not math.isfinite(video_duration)
+              or video_duration <= 0
+          ):
+              raise RuntimeError(
+                  "Invalid video duration"
+              )
+
+          print("Source FPS:", source_fps)
+
+          print(
+              "Source resolution:",
+              video_stream["width"],
+              "x",
+              video_stream["height"]
+          )
+
+          print("Target FPS:", FPS)
+          print("Target resolution:", WIDTH, HEIGHT)
+
+          if source_fps < 59:
+              print(
+                  "Source below 60 FPS. "
+                  "Frame duplication will be used."
+              )
+
+          print("Preparing narration...")
+
+          audio_wav = ROOT / "pai_narration.wav"
+
+          run([
+              "ffmpeg",
+              "-y",
+              "-hide_banner",
+              "-loglevel", "error",
+              "-i", str(audio),
+              "-map", "0:a:0",
+              "-vn",
+              "-t", "601",
+              "-ar", str(SAMPLE_RATE),
+              "-ac", "2",
+              "-c:a", "pcm_s16le",
+              str(audio_wav)
+          ])
+
+          duration = float(
+              probe(audio_wav)["format"]["duration"]
+          )
+
+          if not math.isfinite(duration):
+              raise RuntimeError(
+                  "Invalid audio duration."
+              )
+
+          if duration <= 0:
+              raise RuntimeError(
+                  "Audio is empty."
+              )
+
+          if duration > 600:
+              raise RuntimeError(
+                  "Maximum supported narration: "
+                  "10 minutes."
+              )
+
+          print("Narration duration:", duration)
+
+          if video_duration < duration:
+              print(
+                  "Video shorter than narration. "
+                  "The last frame will be held."
+              )
+
+          print("Loading Whisper AI:", MODEL)
+
+          whisper = WhisperModel(
+              MODEL,
+              device="cpu",
+              compute_type="int8",
+              cpu_threads=max(
+                  1,
+                  min(4, os.cpu_count() or 2)
+              )
+          )
+
+          segments, info = whisper.transcribe(
+              str(audio_wav),
+              language="th",
+              beam_size=5,
+              vad_filter=True,
+              word_timestamps=True,
+              condition_on_previous_text=False,
+              vad_parameters={
+                  "min_silence_duration_ms": 350
+              }
+          )
+
+          words = []
+
+          for segment in segments:
+              if segment.words:
+                  for word in segment.words:
+                      if not word.word.strip():
+                          continue
+
+                      start = max(0.0, word.start)
+                      end = min(duration, word.end)
+
+                      if end <= start:
+                          continue
+
+                      words.append({
+                          "text": word.word,
+                          "start": start,
+                          "end": end
+                      })
+              elif segment.text.strip():
+                  start = max(
+                      0.0,
+                      segment.start
+                  )
+
+                  end = min(
+                      duration,
+                      segment.end
+                  )
+
+                  if end > start:
+                      words.append({
+                          "text": segment.text,
+                          "start": start,
+                          "end": end
+                      })
+
+          if not words:
+              raise RuntimeError(
+                  "AI could not detect speech."
+              )
+
+          print(
+              "Speech recognized:",
+              len(words),
+              "timestamped tokens"
+          )
+
+          del whisper
+
+          font_path = subprocess.check_output([
+              "fc-match",
+              "-f", "%{file}",
+              "Garuda:style=Bold"
+          ]).decode().strip()
+
+          print("Subtitle font:", font_path)
+
+          font = ImageFont.truetype(
+              font_path,
+              FONT_SIZE
+          )
+
+          def width(text):
+              return font.getlength(text.strip())
+
+          def split_text(text):
+              if width(text) <= 790:
+                  return [text.strip()]
+
+              tokens = word_tokenize(
+                  text,
+                  engine="newmm",
+                  keep_whitespace=True
+              )
+
+              lines = []
+              current = ""
+
+              for token in tokens:
+                  test = current + token
+
+                  if (
+                      current.strip()
+                      and width(test) > 790
+                  ):
+                      lines.append(current.strip())
+                      current = token
+                  else:
+                      current = test
+
+              if current.strip():
+                  lines.append(current.strip())
+
+              return lines or [text.strip()]
+
+          captions = []
+          group = []
+
+          def save_caption(items):
+              if not items:
+                  return
+
+              text = "".join(
+                  item["text"]
+                  for item in items
+              ).strip()
+
+              start = max(
+                  0.0,
+                  items[0]["start"]
+              )
+
+              end = min(
+                  duration,
+                  items[-1]["end"]
+              )
+
+              if not text or end <= start:
+                  return
+
+              captions.append({
+                  "start": start,
+                  "end": end,
+                  "text": text,
+                  "lines": split_text(text)
+              })
+
+          for word in words:
+              if group:
+                  combined = "".join(
+                      item["text"]
+                      for item in group
+                  ) + word["text"]
+
+                  gap = (
+                      word["start"]
+                      - group[-1]["end"]
+                  )
+
+                  elapsed = (
+                      word["end"]
+                      - group[0]["start"]
+                  )
+
+                  if (
+                      gap > 0.40
+                      or elapsed > 2.4
+                      or width(combined) > 790
+                  ):
+                      save_caption(group)
+                      group = []
+
+              group.append(word)
+
+          save_caption(group)
+
+          if not captions:
+              raise RuntimeError(
+                  "No captions generated."
+              )
+
+          for i, caption in enumerate(captions):
+              next_time = (
+                  captions[i + 1]["start"]
+                  if i + 1 < len(captions)
+                  else duration
+              )
+
+              caption["end"] = min(
+                  duration,
+                  next_time,
+                  max(
+                      caption["end"] + 0.12,
+                      caption["start"] + 0.35
+                  )
+              )
+
+          captions = [
+              c for c in captions
+              if c["end"] > c["start"]
+          ]
+
+          if not captions:
+              raise RuntimeError(
+                  "No valid subtitle timing."
+              )
+
+          def ass_time(seconds):
+              value = round(
+                  max(0, seconds) * 100
+              )
+
+              hours, value = divmod(
+                  value, 360000
+              )
+
+              minutes, value = divmod(
+                  value, 6000
+              )
+
+              sec, cs = divmod(value, 100)
+
+              return (
+                  f"{hours}:{minutes:02d}:"
+                  f"{sec:02d}.{cs:02d}"
+              )
+
+          def srt_time(seconds):
+              value = round(
+                  max(0, seconds) * 1000
+              )
+
+              hours, value = divmod(
+                  value, 3600000
+              )
+
+              minutes, value = divmod(
+                  value, 60000
+              )
+
+              sec, ms = divmod(value, 1000)
+
+              return (
+                  f"{hours:02d}:{minutes:02d}:"
+                  f"{sec:02d},{ms:03d}"
+              )
+
+          keywords = sorted([
+              "ใช้งานง่าย",
+              "พกพาสะดวก",
+              "น้ำหนักเบา",
+              "ประหยัดเวลา",
+              "สะดวกมาก",
+              "สะดวก",
+              "สวยมาก",
+              "คุ้มมาก",
+              "คุ้มค่า",
+              "ราคาดี",
+              "ราคา",
+              "ส่วนลด",
+              "ประหยัด",
+              "แนะนำ",
+              "ตะกร้า",
+              "พิกัด",
+              "ชอบมาก",
+              "น่ารัก",
+              "แข็งแรง",
+              "ใช้งานได้",
+              "ติดตั้งง่าย",
+              "ขนาดเล็ก",
+              "พกง่าย",
+              "เบามาก",
+              "ดีมาก"
+          ], key=len, reverse=True)
+
+          import re
+
+          keyword_pattern = re.compile(
+              "|".join(
+                  re.escape(k)
+                  for k in keywords
+              )
+          )
+
+          def escape_ass(text):
+              return (
+                  text.replace("\\", " ")
+                  .replace("{", "")
+                  .replace("}", "")
+                  .replace("\n", " ")
+                  .replace("\r", " ")
+              )
+
+          def highlight(text):
+              safe = escape_ass(text)
+
+              return keyword_pattern.sub(
+                  lambda match:
+                      r"{\1c&H004DDEFF&}"
+                      + match.group(0)
+                      + r"{\1c&H00FFFFFF&}",
+                  safe
+              )
+
+          header = f"""[Script Info]
+          ScriptType: v4.00+
+          PlayResX: 1080
+          PlayResY: 1920
+          ScaledBorderAndShadow: yes
+          WrapStyle: 0
+          YCbCr Matrix: TV.709
+
+          [V4+ Styles]
+          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+          Style: Review,Garuda,{FONT_SIZE},&H00FFFFFF,&H0000FFFF,&H00111111,&H70000000,-1,0,0,0,100,100,0,0,1,5,3,2,100,190,460,1
+          Style: Cart,Garuda,72,&H004DDEFF,&H0000FFFF,&H00111111,&H70000000,-1,0,0,0,100,100,0,0,1,5,3,8,90,150,270,1
+
+          [Events]
+          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+          """
+
+          header = "\n".join(
+              line.strip()
+              for line in header.splitlines()
+          ) + "\n"
+
+          events = []
+          srt = []
+          transcript = []
+
+          for index, caption in enumerate(
+              captions, 1
+          ):
+              start = caption["start"]
+              end = caption["end"]
+
+              text = r"\N".join(
+                  highlight(line)
+                  for line in caption["lines"]
+              )
+
+              animation = (
+                  r"{\fad(50,55)"
+                  r"\fscx93\fscy93"
+                  r"\t(0,100,\fscx104\fscy104)"
+                  r"\t(100,200,\fscx100\fscy100)}"
+              )
+
+              events.append(
+                  f"Dialogue: 0,{ass_time(start)},"
+                  f"{ass_time(end)},Review,,0,0,0,,"
+                  f"{animation}{text}"
+              )
+
+              srt.append(
+                  f"{index}\n"
+                  f"{srt_time(start)} --> "
+                  f"{srt_time(end)}\n"
+                  f"{caption['text']}\n"
+              )
+
+              transcript.append(
+                  f"[{start:.2f} - {end:.2f}] "
+                  f"{caption['text']}"
+              )
+
+          if SHOW_CTA:
+              cta_start = max(
+                  0.0,
+                  duration - 3.5
+              )
+
+              cta_animation = (
+                  r"{\fad(180,180)"
+                  r"\fscx88\fscy88"
+                  r"\t(0,160,\fscx105\fscy105)"
+                  r"\t(160,300,\fscx100\fscy100)}"
+              )
+
+              events.append(
+                  f"Dialogue: 1,{ass_time(cta_start)},"
+                  f"{ass_time(duration)},Cart,,0,0,0,,"
+                  + cta_animation
+                  + "พิกัดสินค้าอยู่ในตะกร้า"
+              )
+
+          ass_file = OUTPUT / "subtitles.ass"
+
+          ass_file.write_text(
+              header
+              + "\n".join(events)
+              + "\n",
+              encoding="utf-8"
+          )
+
+          (OUTPUT / "subtitles.srt").write_text(
+              "\n".join(srt),
+              encoding="utf-8-sig"
+          )
+
+          (OUTPUT / "transcript.txt").write_text(
+              "\n".join(transcript),
+              encoding="utf-8-sig"
+          )
+
+          print(
+              "Subtitle count:",
+              len(captions)
+          )
+
+          print("Preparing 60 FPS layout...")
+
+          video_index = video_stream["index"]
+
+          if LAYOUT == "crop":
+              layout_filter = (
+                  f"[0:{video_index}]"
+                  "setpts=PTS-STARTPTS,"
+                  "scale=1080:1920:"
+                  "force_original_aspect_ratio=increase:"
+                  "flags=lanczos,"
+                  "crop=1080:1920,"
+                  "setsar=1"
+                  "[layout];"
+              )
+          else:
+              layout_filter = (
+                  f"[0:{video_index}]"
+                  "setpts=PTS-STARTPTS,"
+                  "split=2[bg][fg];"
+
+                  "[bg]"
+                  "scale=270:480:"
+                  "force_original_aspect_ratio=increase,"
+                  "crop=270:480,"
+                  "boxblur=14:2,"
+                  "eq=brightness=-0.12,"
+                  "scale=1080:1920,"
+                  "setsar=1[background];"
+
+                  "[fg]"
+                  "scale=1080:1920:"
+                  "force_original_aspect_ratio=decrease:"
+                  "force_divisible_by=2:"
+                  "flags=lanczos,"
+                  "setsar=1[foreground];"
+
+                  "[background][foreground]"
+                  "overlay=(W-w)/2:(H-h)/2,"
+                  "setsar=1[layout];"
+              )
+
+          video_filter = (
+              layout_filter
+              + "[layout]"
+              + "fps=fps=60:round=near,"
+              + "tpad=stop_mode=clone:stop=-1,"
+              + f"trim=duration={duration:.6f},"
+              + "setpts=PTS-STARTPTS,"
+              + "subtitles=output/subtitles.ass,"
+              + "format=yuv420p[outv];"
+
+              + "[1:a:0]"
+              + "asetpts=PTS-STARTPTS,"
+              + "loudnorm=I=-16:TP=-1.5:LRA=11,"
+              + "aresample=48000[outa]"
+          )
+
+          finished = (
+              OUTPUT
+              / "PAI_FINISHED_1080P_60FPS.mp4"
+          )
+
+          print("=" * 60)
+          print("RENDERING FULL HD 60 FPS")
+          print("=" * 60)
+
+          run([
+              "ffmpeg",
+              "-y",
+              "-hide_banner",
+              "-loglevel", "warning",
+              "-stats",
+
+              "-i", str(video),
+              "-i", str(audio_wav),
+
+              "-filter_complex",
+              video_filter,
+
+              "-map", "[outv]",
+              "-map", "[outa]",
+
+              "-t", f"{duration:.6f}",
+
+              "-c:v", "libx264",
+              "-preset", "veryfast",
+              "-crf", str(CRF),
+              "-profile:v", "high",
+              "-level:v", "4.2",
+
+              "-pix_fmt", "yuv420p",
+
+              "-r", str(FPS),
+              "-fps_mode", "cfr",
+
+              "-g", "120",
+
+              "-c:a", "aac",
+              "-b:a", AUDIO_BITRATE,
+              "-ar", str(SAMPLE_RATE),
+              "-ac", "2",
+
+              "-movflags", "+faststart",
+              "-map_metadata", "-1",
+
+              str(finished)
+          ])
+
+          print("Checking final video...")
+
+          final_data = probe(finished)
+
+          final_video = next(
+              s for s in final_data["streams"]
+              if s["codec_type"] == "video"
+          )
+
+          final_audio = next(
+              s for s in final_data["streams"]
+              if s["codec_type"] == "audio"
+          )
+
+          final_fps = get_fps(final_video)
+
+          final_duration = float(
+              final_data["format"]["duration"]
+          )
+
+          if final_video["width"] != WIDTH:
+              raise RuntimeError(
+                  "Output width is not 1080."
+              )
+
+          if final_video["height"] != HEIGHT:
+              raise RuntimeError(
+                  "Output height is not 1920."
+              )
+
+          if abs(final_fps - FPS) > 0.01:
+              raise RuntimeError(
+                  f"Expected 60 FPS, got {final_fps}"
+              )
+
+          if final_video["codec_name"] != "h264":
+              raise RuntimeError(
+                  "Video codec is not H.264."
+              )
+
+          if final_audio["codec_name"] != "aac":
+              raise RuntimeError(
+                  "Audio codec is not AAC."
+              )
+
+          if abs(final_duration - duration) > 0.5:
+              raise RuntimeError(
+                  "Video duration mismatch."
+              )
+
+          print("Creating preview images...")
+
+          preview_captions = [
+              captions[0],
+              captions[len(captions) // 2],
+              captions[-1]
+          ]
+
+          for i, caption in enumerate(
+              preview_captions, 1
+          ):
+              time = (
+                  caption["start"]
+                  + caption["end"]
+              ) / 2
+
+              time = max(
+                  0,
+                  min(time, duration - 0.05)
+              )
+
+              run([
+                  "ffmpeg",
+                  "-y",
+                  "-hide_banner",
+                  "-loglevel", "error",
+                  "-ss", f"{time:.3f}",
+                  "-i", str(finished),
+                  "-frames:v", "1",
+                  "-q:v", "2",
+                  str(
+                      OUTPUT
+                      / f"preview_{i}.jpg"
+                  )
+              ])
+
+          report = {
+              "editor": "PAI AUTO EDITOR V2",
+              "input_video": video.name,
+              "input_audio": audio.name,
+              "source_fps": source_fps,
+              "output_fps": final_fps,
+              "width": WIDTH,
+              "height": HEIGHT,
+              "crf": CRF,
+              "video_codec": "H.264",
+              "audio_codec": "AAC",
+              "audio_bitrate": AUDIO_BITRATE,
+              "sample_rate": SAMPLE_RATE,
+              "duration": final_duration,
+              "source_duration": video_duration,
+              "subtitle_count": len(captions),
+              "subtitle_size": FONT_SIZE,
+              "whisper_model": MODEL,
+              "layout": LAYOUT,
+              "cart_message": SHOW_CTA,
+              "size_mb": round(
+                  finished.stat().st_size
+                  / 1024 / 1024,
+                  2
+              )
+          }
+
+          (OUTPUT / "report.json").write_text(
+              json.dumps(
+                  report,
+                  ensure_ascii=False,
+                  indent=2
+              ),
+              encoding="utf-8"
+          )
+
+          print("=" * 60)
+          print("PAI AUTO EDITOR V2 FINISHED")
+          print("=" * 60)
+
+          print(
+              json.dumps(
+                  report,
+                  ensure_ascii=False,
+                  indent=2
+              )
+          )
+
+          print("Resolution check: PASS")
+          print("60 FPS check: PASS")
+          print("Audio check: PASS")
+          print("Duration check: PASS")
+          PY
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile pai_editor.py
+
+      - name: AI transcription and 60 FPS rendering
+        env:
+          WHISPER_MODEL: ${{ inputs.model }}
+          VIDEO_LAYOUT: ${{ inputs.layout }}
+          SHOW_CTA: ${{ inputs.show_cta }}
+          FONT_SIZE: ${{ inputs.subtitle_size }}
+        run: |
+          python -u pai_editor.py
+
+      - name: Upload finished video
+        uses: actions/upload-artifact@v4
+        with:
+          name: PAI-VIDEO-1080P-60FPS
+          path: output/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Finished
+        run: |
+          echo "PAI AUTO EDITOR V2 COMPLETE"
+          echo "1080 x 1920 / 60 FPS"
+          echo "Download the video from Artifacts."
